@@ -39,7 +39,8 @@ vec3 aces(vec3 x) {
 }
 
 void main() {
-    vec3 color = texture(sceneTex, uv).rgb;
+    vec4 scene = texture(sceneTex, uv);
+    vec3 color = scene.rgb;
     float depth = texture(depthTex, uv).r;
 
     // Rebuild the view-space and world-space position of this pixel
@@ -51,8 +52,8 @@ void main() {
     vec3 up = normalize(cameraPos); // planet centre is at the origin
 
     if (depth >= 0.99999) {
-        // Nothing was drawn here: sky
-        color = skyColor(rayDir, up, true);
+        // No solid surface here: sky, with any smoke (scene alpha) composited on top
+        color = skyColor(rayDir, up, true) * (1.0 - scene.a) + scene.rgb;
     } else {
         // Aerial perspective: distant terrain fades into the sky colour in that direction
         float dist = length(viewP.xyz);

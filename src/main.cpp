@@ -14,6 +14,8 @@
 #include <algorithm>
 #include "stb_image.h"
 #include "perlin.h"
+#include "glb_loader.h"
+#include <deque>
 
 const int WINDOW_WIDTH = 1920;
 const int WINDOW_HEIGHT = 1080;
@@ -147,6 +149,33 @@ float sampleHeightBilinear(const unsigned char* data, int w, int h, glm::vec2 uv
 }
 
 
+// Critically damped spring (same idea as Unity's SmoothDamp).
+// Moves `current` towards `target` with a smooth, continuous velocity.
+float smoothDamp(float current, float target, float& velocity,
+                 float smoothTime, float maxSpeed, float dt)
+{
+    smoothTime = std::max(0.0001f, smoothTime);
+    float omega = 2.0f / smoothTime;
+    float x = omega * dt;
+    float expo = 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
+
+    float change = current - target;
+    float maxChange = maxSpeed * smoothTime;
+    change = std::clamp(change, -maxChange, maxChange);
+    float clampedTarget = current - change;
+
+    float temp = (velocity + omega * change) * dt;
+    velocity = (velocity - omega * temp) * expo;
+    float result = clampedTarget + (change + temp) * expo;
+
+    // Don't overshoot
+    if ((target - current > 0.0f) == (result > target)) {
+        result = target;
+        velocity = 0.0f;
+    }
+    return result;
+}
+
 float fbm(glm::vec3 p, int octaves,
           float lacunarity,
           float persistence, PerlinNoise3D& perlin)
@@ -247,10 +276,10 @@ int main() {
         return -1;
     }
     glfwMakeContextCurrent(window);
+    glfwSwapInterval(1); // vsync: steady frame pacing, less visible stutter
     glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
-    glfwSetCursorPosCallback(window, mouse_callback);
+    // Mouse look is off: the chase camera follows the plane
     glfwSetScrollCallback(window, scroll_callback);
-    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
         std::cout << "Failed to initialize GLAD" << std::endl;
@@ -352,7 +381,8 @@ int main() {
     }
 
     Shader shader("src/shader.vs", "src/shader.fs", false);
-
+    Shader planeShader("src/plane.vs", "src/plane.fs", false);
+    Shader smokeShader("src/smoke.vs", "src/smoke.fs", false);
     Shader postShader("src/post.vs", "src/post.fs", false);
 
     // Empty VAO: the post pass draws one fullscreen triangle built from gl_VertexID
@@ -368,60 +398,304 @@ int main() {
     float vignette   = 0.35f;
     float fogDensity = 0.0006f;
 
+    // The planet's tilt is fixed, so build its model matrix once
+    glm::mat4 planetModel = glm::rotate(glm::mat4(1.0f), glm::radians(23.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+    glm::mat3 worldToPlanet = glm::transpose(glm::mat3(planetModel));
+
+    // Exact terrain radius under a world-space direction (same maths as the mesh)
+    auto groundRadius = [&](glm::vec3 worldDir) {
+        glm::vec3 d = glm::normalize(worldToPlanet * worldDir);
+        float hRaw = terrainHeight(d, perlin);
+        float e = (hRaw < 0.0f) ? -0.003f : hRaw / maxHeight;
+        return baseRadius + displacementScale * e;
+    };
+
+    // ======================= Plane setup =======================
+    // ---- Flight settings ----
+    float planeLength   = 6.0f;   // SIZE of the plane in world units (was 3). Camera scales with it.
+    float planeSpeed    = 60.0f;  // units per second
+    float clearance     = 12.0f;  // preferred height above the terrain
+    float minClearance  = 4.0f;   // hard limit: never closer to the ground than this
+    float maxClimbRate  = 40.0f;  // units per second it can climb or descend
+    float altitudeSmoothTime = 0.5f; // seconds; higher = gentler height changes
+    float lookAheadDist = 200.0f; // how far ahead it scans for mountains
+    float sampleStep    = 4.0f;   // about the mesh's vertex spacing, so no peak is skipped
+    float maxBankDeg    = 40.0f;  // how far it leans in a turn
+    float maxTurnRate   = 0.9f;   // radians per second at full bank
+    // glTF models face +Z. If yours flies sideways or backwards, try 90, -90 or 180.
+    float modelYawOffsetDeg = 0.0f;
+
+    // ---- Chase camera settings ----
+    // Fixed distances: a bigger planeLength now really looks bigger on screen.
+    float camDistance = 24.0f;
+    float camHeight   = 7.0f;
+
+    GLBModel planeModel;
+    if (!planeModel.load("plane.glb") || planeModel.allPositions.empty()) {
+        std::cout << "Failed to load plane.glb" << std::endl;
+        glfwTerminate();
+        return -1;
+    }
+
+    // Centre and scale the model, and find its wingtips from the actual vertices
+    glm::mat4 yawFix = glm::rotate(glm::mat4(1.0f), glm::radians(modelYawOffsetDeg), glm::vec3(0, 1, 0));
+    glm::vec3 bMin(1e9f), bMax(-1e9f);
+    glm::vec3 leftTip(-1e9f), rightTip(1e9f);
+    for (const glm::vec3& p0 : planeModel.allPositions) {
+        glm::vec3 p = glm::vec3(yawFix * glm::vec4(p0, 1.0f));
+        bMin = glm::min(bMin, p);
+        bMax = glm::max(bMax, p);
+        if (p.x > leftTip.x)  leftTip = p;   // +X is the plane's left with +Z forward, +Y up
+        if (p.x < rightTip.x) rightTip = p;
+    }
+    glm::vec3 modelCenter = (bMin + bMax) * 0.5f;
+    glm::vec3 extent = bMax - bMin;
+    float modelScale = planeLength / std::max(extent.x, extent.z);
+    std::cout << "[Plane] meshes: " << planeModel.meshes.size()
+              << "  model size (x,y,z): " << extent.x << ", " << extent.y << ", " << extent.z
+              << "  scale: " << modelScale << std::endl;
+    glm::mat4 modelFix = glm::scale(glm::mat4(1.0f), glm::vec3(modelScale))
+                       * glm::translate(glm::mat4(1.0f), -modelCenter)
+                       * yawFix;
+    glm::vec3 wingtipLocal[2] = { (leftTip - modelCenter) * modelScale,
+                                  (rightTip - modelCenter) * modelScale };
+
+    // ---- Flight state ----
+    glm::vec3 planeUp      = glm::normalize(glm::vec3(0.0f, 0.0f, 1.0f)); // direction from planet centre
+    glm::vec3 planeForward = glm::vec3(1.0f, 0.0f, 0.0f);                 // tangent heading
+    float planeRadius = groundRadius(planeUp) + clearance;
+    float bank = 0.0f;   // radians, positive = banking right
+    float pitch = 0.0f;  // radians, positive = nose up
+    float altitudeVelocity = 0.0f; // smoothed vertical speed, also drives the nose pitch
+    glm::vec3 camPos = planeUp * planeRadius - planeForward * camDistance + planeUp * camHeight;
+    glm::vec3 camForward = planeForward; // smoothed camera orientation
+    glm::vec3 camUpSmooth = planeUp;
+    float camLift = 0.0f;                // extra height when the camera would hit terrain
+
+    // ---- Smoke trails ----
+    struct TrailPoint { glm::vec3 pos; float age; };
+    std::deque<TrailPoint> trails[2];
+    float trailLifetime = 3.5f;
+
+    unsigned int smokeVAO, smokeVBO;
+    glGenVertexArrays(1, &smokeVAO);
+    glGenBuffers(1, &smokeVBO);
+    glBindVertexArray(smokeVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, smokeVBO);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);                    // position
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));  // side -1..1
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(4 * sizeof(float)));  // life 0..1
+    glEnableVertexAttribArray(2);
+    glBindVertexArray(0);
+    std::vector<float> smokeVerts;
+
     lastFrame = static_cast<float>(glfwGetTime());
 
     while (!glfwWindowShouldClose(window)) {
         float currentFrame = static_cast<float>(glfwGetTime());
         deltaTime = currentFrame - lastFrame;
         lastFrame = currentFrame;
+        float dt = std::min(deltaTime, 0.05f); // avoid huge jumps after a stall
 
         glfwPollEvents();
         processInput(window);
+
+        // ======================= Flight update =======================
+        float turnInput = 0.0f;
+        if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) turnInput -= 1.0f;
+        if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) turnInput += 1.0f;
+
+        // Bank eases towards the target lean; turning follows the bank like a real plane
+        float targetBank = turnInput * glm::radians(maxBankDeg);
+        bank += (targetBank - bank) * (1.0f - std::exp(-dt * 3.0f));
+        float yawRate = maxTurnRate * (bank / glm::radians(maxBankDeg));
+        planeForward = glm::angleAxis(-yawRate * dt, planeUp) * planeForward;
+
+        // Fly forward along the sphere: rotate position and heading together
+        glm::vec3 moveAxis = glm::normalize(glm::cross(planeUp, planeForward));
+        glm::quat move = glm::angleAxis(planeSpeed * dt / planeRadius, moveAxis);
+        planeUp = glm::normalize(move * planeUp);
+        planeForward = move * planeForward;
+        planeForward = glm::normalize(planeForward - glm::dot(planeForward, planeUp) * planeUp);
+
+        // ---- Follow the terrain ----
+        // For every point ahead: how high must we be NOW to clear it, given we can
+        // only climb at maxClimbRate before we get there? Far peaks need less height now.
+        // Three lanes (centre and both wingtips) so a peak beside the path is not missed.
+        // Points behind the plane keep the chase camera out of the slope we just passed.
+        glm::vec3 leftNow = glm::cross(planeUp, planeForward);
+        const float lanes[3] = { 0.0f, planeLength * 0.6f, -planeLength * 0.6f };
+        float targetRadius = 0.0f;
+        for (float d = -camDistance; d <= lookAheadDist; d += sampleStep) {
+            for (float lane : lanes) {
+                glm::vec3 dir = glm::normalize(planeUp * planeRadius + planeForward * d + leftNow * lane);
+                float need;
+                if (d < 0.0f)  // behind: only the camera's clearance matters
+                    need = groundRadius(dir) + 3.0f - camHeight;
+                else
+                    need = groundRadius(dir) + clearance - maxClimbRate * (d / planeSpeed);
+                targetRadius = std::max(targetRadius, need);
+            }
+        }
+
+        // Critically damped spring: smooth position AND smooth vertical speed (no jitter)
+        planeRadius = smoothDamp(planeRadius, targetRadius, altitudeVelocity,
+                                 altitudeSmoothTime, maxClimbRate * 1.5f, dt);
+
+        // Safety net, should rarely trigger
+        float floorRadius = groundRadius(planeUp) + minClearance;
+        if (planeRadius < floorRadius) {
+            planeRadius = floorRadius;
+            altitudeVelocity = std::max(altitudeVelocity, 0.0f);
+        }
+
+        // Nose follows the smoothed climb/descent
+        float targetPitch = std::clamp(std::atan2(altitudeVelocity, planeSpeed), glm::radians(-25.0f), glm::radians(25.0f));
+        pitch += (targetPitch - pitch) * (1.0f - std::exp(-dt * 6.0f));
+
+        // Small idle wobble so it feels like it is flying through air
+        float wobbleRoll  = glm::radians(3.0f) * std::sin(currentFrame * 0.7f)
+                          + glm::radians(1.5f) * std::sin(currentFrame * 1.9f);
+        float wobblePitch = glm::radians(2.0f) * std::sin(currentFrame * 0.5f);
+
+        // Build the plane's world matrix: model +X = left, +Y = up, +Z = forward
+        glm::vec3 planePos = planeUp * planeRadius;
+        glm::vec3 planeLeft = glm::cross(planeUp, planeForward);
+        glm::mat4 planeWorld(1.0f);
+        planeWorld[0] = glm::vec4(planeLeft, 0.0f);
+        planeWorld[1] = glm::vec4(planeUp, 0.0f);
+        planeWorld[2] = glm::vec4(planeForward, 0.0f);
+        planeWorld[3] = glm::vec4(planePos, 1.0f);
+        planeWorld = glm::rotate(planeWorld, bank + wobbleRoll, glm::vec3(0, 0, 1));
+        planeWorld = glm::rotate(planeWorld, -(pitch + wobblePitch), glm::vec3(1, 0, 0));
+        glm::mat4 planeMatrix = planeWorld * modelFix;
+
+        // Chase camera: position is locked to the plane, only its ORIENTATION is smoothed.
+        // (Smoothing the position of a fast-moving target lags and stutters with frame time.)
+        camForward  = glm::normalize(glm::mix(camForward,  planeForward, 1.0f - std::exp(-dt * 4.0f)));
+        camUpSmooth = glm::normalize(glm::mix(camUpSmooth, planeUp,      1.0f - std::exp(-dt * 8.0f)));
+        camPos = planePos - camForward * camDistance + camUpSmooth * camHeight;
+
+        // Keep the camera out of the terrain: rises at once if needed, settles back smoothly
+        float camR = glm::length(camPos);
+        float neededLift = std::max(0.0f, groundRadius(camPos / camR) + 3.0f - camR);
+        camLift += (neededLift - camLift) * (1.0f - std::exp(-dt * 3.0f));
+        camLift = std::max(camLift, neededLift);
+        camPos += (camPos / camR) * camLift;
+
+        glm::vec3 camUp = glm::angleAxis(bank * 0.3f, camForward) * camUpSmooth;
+        glm::mat4 view = glm::lookAt(camPos, planePos + planeForward * planeLength * 2.0f, camUp);
+
+        // ======================= Smoke trail update =======================
+        for (int t = 0; t < 2; t++) {
+            for (auto& p : trails[t]) p.age += dt;
+            while (!trails[t].empty() && trails[t].front().age > trailLifetime) trails[t].pop_front();
+            glm::vec3 tip = glm::vec3(planeMatrix * glm::vec4(wingtipLocal[t], 1.0f));
+            trails[t].push_back({ tip, 0.0f });
+        }
+
+        // Build camera-facing ribbons: two vertices per trail point
+        smokeVerts.clear();
+        int trailFirst[2], trailCount[2];
+        for (int t = 0; t < 2; t++) {
+            trailFirst[t] = static_cast<int>(smokeVerts.size() / 5);
+            const auto& tr = trails[t];
+            for (size_t i = 0; i < tr.size(); i++) {
+                glm::vec3 prev = tr[i == 0 ? 0 : i - 1].pos;
+                glm::vec3 next = tr[i + 1 < tr.size() ? i + 1 : i].pos;
+                glm::vec3 dir = next - prev;
+                if (glm::length(dir) < 1e-5f) dir = planeForward;
+                glm::vec3 side = glm::cross(dir, camPos - tr[i].pos);
+                float sl = glm::length(side);
+                side = (sl > 1e-6f) ? side / sl : planeLeft;
+
+                float life = tr[i].age / trailLifetime;
+                float width = (0.06f + 0.5f * std::pow(life, 0.6f)) * planeLength; // spreads out as it ages
+                for (int s = -1; s <= 1; s += 2) {
+                    glm::vec3 v = tr[i].pos + side * (width * s);
+                    smokeVerts.insert(smokeVerts.end(), { v.x, v.y, v.z, (float)s, life });
+                }
+            }
+            trailCount[t] = static_cast<int>(smokeVerts.size() / 5) - trailFirst[t];
+        }
 
         int w, h;
         glfwGetFramebufferSize(window, &w, &h);
         if (w > 0 && h > 0) { // skip drawing when minimized
             if (w != fboW || h != fboH) createSceneTargets(w, h);
 
-            // ---------- Pass 1: render the planet into the HDR target ----------
+            glm::mat4 projection = glm::perspective(glm::radians(camera.Zoom),
+                static_cast<float>(w) / static_cast<float>(h), 0.5f, 10000.0f);
+
+            // ---------- Pass 1: render into the HDR target ----------
             glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO);
             glViewport(0, 0, w, h);
             glEnable(GL_DEPTH_TEST);
-            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f); // alpha 0 = sky, used by the post pass
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
 
+            // Planet
             shader.use();
             shader.setVec3("sunDir", sunDir);
-            glm::mat4 projection = glm::perspective(glm::radians(camera.Zoom),
-                static_cast<float>(w) / static_cast<float>(h),1.0f,10000.0f); // near = 1.0 gives better depth precision at this scale
-            glm::mat4 model = glm::rotate(glm::mat4(1.0f), glm::radians(23.0f), glm::vec3(0.0f, 0.0f, 1.0f));
             shader.setMat4("projection", projection);
-            shader.setMat4("view", camera.GetViewMatrix());
-            shader.setMat4("model",model);
-            shader.setVec3("viewPos",camera.Position);
-            shader.setFloat("intensity",1.0f);
-            shader.setInt("albedoMap",0);
+            shader.setMat4("view", view);
+            shader.setMat4("model", planetModel);
+            shader.setVec3("viewPos", camPos);
+            shader.setFloat("intensity", 1.0f);
+            shader.setInt("albedoMap", 0);
             shader.setFloat("baseRadius", baseRadius);
             shader.setFloat("displacementScale", displacementScale);
-
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, albedoTex);
             glBindVertexArray(vao);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(indices.size()), GL_UNSIGNED_INT, (void*)0);
 
+            // Plane
+            planeShader.use();
+            planeShader.setMat4("projection", projection);
+            planeShader.setMat4("view", view);
+            planeShader.setVec3("sunDir", sunDir);
+            planeShader.setVec3("viewPos", camPos);
+            planeShader.setVec3("upDir", planeUp);
+            planeShader.setInt("albedoMap", 0);
+            for (const GLBMesh& mesh : planeModel.meshes) {
+                planeShader.setMat4("model", planeMatrix * mesh.modelMatrix);
+                planeShader.setInt("hasTexture", mesh.albedoTex != 0 ? 1 : 0);
+                planeShader.setVec3("baseColorFactor", glm::vec3(mesh.baseColorFactor));
+                mesh.draw();
+            }
+
+            // Smoke (transparent, drawn last, does not write depth)
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glEnable(GL_BLEND);
+            // Colour blends normally; alpha accumulates coverage so the sky shows through correctly
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(GL_FALSE);
+            smokeShader.use();
+            smokeShader.setMat4("projection", projection);
+            smokeShader.setMat4("view", view);
+            glBindVertexArray(smokeVAO);
+            glBindBuffer(GL_ARRAY_BUFFER, smokeVBO);
+            glBufferData(GL_ARRAY_BUFFER, smokeVerts.size() * sizeof(float), smokeVerts.data(), GL_STREAM_DRAW);
+            for (int t = 0; t < 2; t++)
+                if (trailCount[t] >= 4) glDrawArrays(GL_TRIANGLE_STRIP, trailFirst[t], trailCount[t]);
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+
             // ---------- Pass 2: sky, haze, tonemapping and grading to the screen ----------
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, w, h);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
             glDisable(GL_DEPTH_TEST);
 
             postShader.use();
             postShader.setInt("sceneTex", 0);
             postShader.setInt("depthTex", 1);
             postShader.setMat4("invProjection", glm::inverse(projection));
-            postShader.setMat4("invView", glm::inverse(camera.GetViewMatrix()));
-            postShader.setVec3("cameraPos", camera.Position);
+            postShader.setMat4("invView", glm::inverse(view));
+            postShader.setVec3("cameraPos", camPos);
             postShader.setVec3("sunDir", sunDir);
             postShader.setFloat("exposure", exposure);
             postShader.setFloat("saturation", saturation);
@@ -443,6 +717,10 @@ int main() {
 
         glfwSwapBuffers(window);
     }
+
+    planeModel.cleanup();
+    glDeleteVertexArrays(1, &smokeVAO);
+    glDeleteBuffers(1, &smokeVBO);
 
     glDeleteVertexArrays(1, &postVAO);
     glDeleteFramebuffers(1, &sceneFBO);
@@ -472,14 +750,7 @@ void processInput(GLFWwindow* window) {
     if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
         glfwSetWindowShouldClose(window, true);
 
-    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)
-        camera.ProcessKeyboard(FORWARD, deltaTime);
-    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)
-        camera.ProcessKeyboard(BACKWARD, deltaTime);
-    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)
-        camera.ProcessKeyboard(LEFT, deltaTime);
-    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)
-        camera.ProcessKeyboard(RIGHT, deltaTime);
+    // A / D steering is read in the main loop (flight update)
 }
 
 void mouse_callback(GLFWwindow* window, double xposIn, double yposIn) {
