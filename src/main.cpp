@@ -13,11 +13,12 @@
 #include <cmath>
 #include <algorithm>
 #include "stb_image.h"
+#include "perlin.h"
 
 const int WINDOW_WIDTH = 1920;
 const int WINDOW_HEIGHT = 1080;
 
-Camera camera(glm::vec3(0.0f, 0.25f, 2.35f), glm::vec3(0.0f, 1.0f, 0.0f), -90.0f, 0.0f);
+Camera camera(glm::vec3(0.0f, 0.0f, 1250.0f),glm::vec3(0.0f, 1.0f, 0.0f),-90.0f,0.0f);
 
 float lastX = WINDOW_WIDTH / 2.0f;
 float lastY = WINDOW_HEIGHT / 2.0f;
@@ -30,6 +31,47 @@ bool takeScreenshot = false;
 bool pKeyWasPressed = false;
 bool wireframe = false;
 bool zKeyWasPressed = false;
+
+// Off-screen HDR render target for post-processing
+unsigned int sceneFBO = 0, sceneColorTex = 0, sceneDepthTex = 0;
+int fboW = 0, fboH = 0;
+
+void createSceneTargets(int w, int h) {
+    if (sceneFBO) {
+        glDeleteFramebuffers(1, &sceneFBO);
+        glDeleteTextures(1, &sceneColorTex);
+        glDeleteTextures(1, &sceneDepthTex);
+    }
+    glGenFramebuffers(1, &sceneFBO);
+    glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO);
+
+    // HDR colour: values above 1.0 survive until tonemapping
+    glGenTextures(1, &sceneColorTex);
+    glBindTexture(GL_TEXTURE_2D, sceneColorTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sceneColorTex, 0);
+
+    // Depth as a texture so the post pass can draw the sky and distance haze
+    glGenTextures(1, &sceneDepthTex);
+    glBindTexture(GL_TEXTURE_2D, sceneDepthTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, sceneDepthTex, 0);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        std::cout << "Scene framebuffer is incomplete" << std::endl;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    fboW = w;
+    fboH = h;
+}
 
 void framebuffer_size_callback(GLFWwindow* window, int width, int height);
 void mouse_callback(GLFWwindow* window, double xposIn, double yposIn);
@@ -56,6 +98,12 @@ glm::vec2 spherePointToUV(const glm::vec3& point) {
 }
 
 void computeNormals(std::vector<glm::vec3>& vertices, std::vector<int>& indices){
+    //Clear the placeholder normals first, otherwise the original sphere normal
+    //is mixed into the result and softens the terrain shading
+    for(int i=1; i<vertices.size(); i+=2){
+        vertices[i] = glm::vec3(0.0f);
+    }
+
     //Iterate over each triangle
     for(int i=0; i<indices.size(); i+=3){
         //Calculate normals and replace the placeholders
@@ -98,6 +146,91 @@ float sampleHeightBilinear(const unsigned char* data, int w, int h, glm::vec2 uv
     return height;
 }
 
+
+float fbm(glm::vec3 p, int octaves,
+          float lacunarity,
+          float persistence, PerlinNoise3D& perlin)
+{
+    float total = 0.0f;
+    float amplitude = 1.0f;
+    float frequency = 1.0f;
+    float maxAmplitude = 0.0f;
+
+    for (int i = 0; i < octaves; i++)
+    {
+        total += amplitude * perlin.evaluate(p.x*frequency,p.y*frequency,p.z*frequency);
+
+        maxAmplitude += amplitude;
+
+        amplitude *= persistence;
+        frequency *= lacunarity;
+    }
+
+    return total / maxAmplitude;
+}
+
+// Ridged multifractal: turns the smooth hills of Perlin noise into sharp
+// crests. Finer octaves are weighted by the previous octave, so the detail
+// gathers on the ridges and the valleys stay smooth.
+// Assumes perlin.evaluate() returns values around [-1, 1]. If yours returns
+// [0, 1], use  n = n * 2.0f - 1.0f  before the abs().
+float ridgedFbm(glm::vec3 p, int octaves, float lacunarity,
+                float gain, PerlinNoise3D& perlin)
+{
+    float sum = 0.0f;
+    float amplitude = 0.5f;
+    float frequency = 1.0f;
+    float weight = 1.0f;
+    float norm = 0.0f;
+
+    for (int i = 0; i < octaves; i++)
+    {
+        float n = perlin.evaluate(p.x*frequency, p.y*frequency, p.z*frequency);
+        n = 1.0f - std::abs(n);   // sharp crease where the noise crosses zero
+        n *= n;                   // sharpen the crest
+        n *= weight;              // put detail on the ridges, not in the valleys
+        weight = std::clamp(n * 2.0f, 0.0f, 1.0f);
+
+        sum += n * amplitude;
+        norm += amplitude;
+
+        amplitude *= gain;
+        frequency *= lacunarity;
+    }
+
+    return sum / norm;
+}
+
+// Raw terrain height for a unit direction on the sphere.
+// < 0 means ocean, > 0 means land (normalized later so the tallest peak = 1).
+float terrainHeight(glm::vec3 dir, PerlinNoise3D& perlin)
+{
+    // 1. Domain warp: bends coastlines and mountain ranges so they look natural
+    glm::vec3 warp(
+        fbm(dir*2.0f + glm::vec3(13.1f, 0.0f, 0.0f), 3, 2.0f, 0.5f, perlin),
+        fbm(dir*2.0f + glm::vec3(0.0f, 27.7f, 0.0f), 3, 2.0f, 0.5f, perlin),
+        fbm(dir*2.0f + glm::vec3(0.0f, 0.0f, 41.3f), 3, 2.0f, 0.5f, perlin));
+    glm::vec3 p = dir + warp*0.35f;
+
+    // 2. Continents: low frequency, decides land vs ocean
+    float continent = fbm(p*1.3f, 5, 2.0f, 0.5f, perlin) + 0.04f; // raise the bias for more land
+    if (continent < 0.0f) return continent;
+
+    float inland = glm::smoothstep(0.0f, 0.12f, continent); // 0 at the coast, 1 inland
+
+    // 3. Rolling hills on all land
+    float hills = fbm(p*8.0f, 4, 2.0f, 0.5f, perlin)*0.5f + 0.5f;
+
+    // 4. Mountain ranges, only where a second low-frequency noise is high
+    float rangeMask = glm::smoothstep(-0.05f, 0.2f,
+        fbm(p*2.2f + glm::vec3(7.7f, 3.3f, 1.1f), 3, 2.0f, 0.5f, perlin));
+    float mountains = ridgedFbm(p*5.0f, 7, 2.1f, 0.5f, perlin);
+    mountains = std::pow(mountains, 1.5f); // taller, sharper peaks and wider valleys
+
+    return continent*0.3f + hills*0.06f*inland + mountains*rangeMask*inland;
+}
+
+
 int main() {
     if (!glfwInit()) {
         std::cout << "Failed to initialize GLFW" << std::endl;
@@ -131,6 +264,9 @@ int main() {
     IcoSphere icos = IcoSphere(8);
     icos.data(vertices,indices);
 
+    //Generate Perlin Noise
+    PerlinNoise3D perlin = PerlinNoise3D();
+
     //Load the heightmap
     stbi_set_flip_vertically_on_load(true); // aligns v = 0 with South Pole, v = 1 with North Pole
     int width = 0, height = 0, channels = 0;
@@ -143,15 +279,27 @@ int main() {
     }
 
     //Assign height using heightmap
-    float baseRadius = 1.0f;
-    float displacementScale = 0.045f;
-    for(int i=0; i<vertices.size();i++){
-        //Find the uv coords for each point
-        glm::vec3 dir = glm::normalize(vertices[i]);
-        glm::vec2 uv = spherePointToUV(dir);
+    float baseRadius = 1000.0f;
+    float displacementScale = 70.0f; // height of the tallest peak in world units (was 18)
 
-        float elevation = sampleHeightBilinear(heightData,width,height,uv);
-        vertices[i] = glm::normalize(dir)*(baseRadius + displacementScale*elevation);
+    //Pass 1: raw heights
+    std::vector<float> rawHeights(vertices.size()/2);
+    float maxHeight = 0.0f;
+    for(size_t i=0; i<vertices.size(); i+=2){
+        glm::vec3 dir = glm::normalize(vertices[i]);
+        float h = terrainHeight(dir, perlin);
+        rawHeights[i/2] = h;
+        maxHeight = std::max(maxHeight, h);
+    }
+    if (maxHeight <= 0.0f) maxHeight = 1.0f;
+
+    //Pass 2: normalize so the land runs from 0 (coast) to 1 (highest peak),
+    //and flatten the ocean just below sea level
+    for(size_t i=0; i<vertices.size(); i+=2){
+        glm::vec3 dir = glm::normalize(vertices[i]);
+        float h = rawHeights[i/2];
+        float elevation = (h < 0.0f) ? -0.003f : h / maxHeight;
+        vertices[i] = dir*(baseRadius + displacementScale*elevation);
     }
 
     stbi_image_free(heightData);
@@ -205,7 +353,21 @@ int main() {
 
     Shader shader("src/shader.vs", "src/shader.fs", false);
 
-    glEnable(GL_DEPTH_TEST);
+    Shader postShader("src/post.vs", "src/post.fs", false);
+
+    // Empty VAO: the post pass draws one fullscreen triangle built from gl_VertexID
+    unsigned int postVAO;
+    glGenVertexArrays(1, &postVAO);
+
+    const glm::vec3 sunDir = glm::normalize(glm::vec3(0.85f, 0.35f, 0.45f));
+
+    // Colour grading controls
+    float exposure   = 1.0f;
+    float saturation = 1.15f;
+    float contrast   = 1.06f;
+    float vignette   = 0.35f;
+    float fogDensity = 0.0006f;
+
     lastFrame = static_cast<float>(glfwGetTime());
 
     while (!glfwWindowShouldClose(window)) {
@@ -216,16 +378,23 @@ int main() {
         glfwPollEvents();
         processInput(window);
 
-        glClearColor(0.02f, 0.02f, 0.035f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
-
         int w, h;
         glfwGetFramebufferSize(window, &w, &h);
         if (w > 0 && h > 0) { // skip drawing when minimized
+            if (w != fboW || h != fboH) createSceneTargets(w, h);
+
+            // ---------- Pass 1: render the planet into the HDR target ----------
+            glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO);
+            glViewport(0, 0, w, h);
+            glEnable(GL_DEPTH_TEST);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+
             shader.use();
+            shader.setVec3("sunDir", sunDir);
             glm::mat4 projection = glm::perspective(glm::radians(camera.Zoom),
-                static_cast<float>(w) / static_cast<float>(h), 0.1f, 100.0f);
+                static_cast<float>(w) / static_cast<float>(h),1.0f,10000.0f); // near = 1.0 gives better depth precision at this scale
             glm::mat4 model = glm::rotate(glm::mat4(1.0f), glm::radians(23.0f), glm::vec3(0.0f, 0.0f, 1.0f));
             shader.setMat4("projection", projection);
             shader.setMat4("view", camera.GetViewMatrix());
@@ -233,18 +402,52 @@ int main() {
             shader.setVec3("viewPos",camera.Position);
             shader.setFloat("intensity",1.0f);
             shader.setInt("albedoMap",0);
+            shader.setFloat("baseRadius", baseRadius);
+            shader.setFloat("displacementScale", displacementScale);
 
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, albedoTex);
             glBindVertexArray(vao);
             glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(indices.size()), GL_UNSIGNED_INT, (void*)0);
-            if (takeScreenshot) saveScreenshot(window);
+
+            // ---------- Pass 2: sky, haze, tonemapping and grading to the screen ----------
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, w, h);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glDisable(GL_DEPTH_TEST);
+
+            postShader.use();
+            postShader.setInt("sceneTex", 0);
+            postShader.setInt("depthTex", 1);
+            postShader.setMat4("invProjection", glm::inverse(projection));
+            postShader.setMat4("invView", glm::inverse(camera.GetViewMatrix()));
+            postShader.setVec3("cameraPos", camera.Position);
+            postShader.setVec3("sunDir", sunDir);
+            postShader.setFloat("exposure", exposure);
+            postShader.setFloat("saturation", saturation);
+            postShader.setFloat("contrast", contrast);
+            postShader.setFloat("vignetteStrength", vignette);
+            postShader.setFloat("fogDensity", fogDensity);
+
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, sceneColorTex);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, sceneDepthTex);
+            glBindVertexArray(postVAO);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glActiveTexture(GL_TEXTURE0);
+
+            if (takeScreenshot) saveScreenshot(window); // captures the final graded image
         }
         takeScreenshot = false;
 
         glfwSwapBuffers(window);
     }
 
+    glDeleteVertexArrays(1, &postVAO);
+    glDeleteFramebuffers(1, &sceneFBO);
+    glDeleteTextures(1, &sceneColorTex);
+    glDeleteTextures(1, &sceneDepthTex);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     glDeleteBuffers(1, &ibo);
